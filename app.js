@@ -787,6 +787,34 @@ function attachRealtimeSync(){
     realtimeUnsubs.push(unsub);
   });
 }
+// A backgrounded mobile browser tab can have its JS/network fully paused by
+// the OS, silently dropping attachRealtimeSync()'s onSnapshot connections;
+// the tab may not notice until some later interaction, so a phone that was
+// already open before another device saved a change can keep showing stale
+// data indefinitely. As a safety net, do one fresh fetch+merge (same
+// local-wins merge used on login, so it can't clobber an in-flight edit)
+// whenever the page comes back to the foreground.
+let lastCloudResumeRefresh=0;
+async function refreshFromCloudOnResume(){
+  if(!user || !db) return;
+  const now=Date.now();
+  if(now-lastCloudResumeRefresh<15000) return;   // 너무 잦은 재조회 방지
+  lastCloudResumeRefresh=now;
+  try{
+    const {combined, raw}=await fetchAllGroups();
+    if(!Object.keys(combined).length) return;
+    const cloudState=migrateCloudDoc(combined);
+    const merged=mergeStates(state, cloudState);
+    if(deepEqual(merged, state)) return;
+    state=merged;
+    saveLocal();
+    const modalBg=document.getElementById('modalBg');
+    const modalOpen=modalBg && modalBg.classList.contains('show');
+    const activeTag=document.activeElement && document.activeElement.tagName;
+    if(modalOpen || activeTag==='INPUT' || activeTag==='TEXTAREA') return;
+    renderTabs(); renderAll(); updateHeartIcon();
+  }catch(e){ console.warn(e); }
+}
 
 /* ---------- 하루 앱(별도 Firebase 프로젝트) 몸무게 양방향 연동 ---------- */
 const HARU_FIREBASE_CONFIG={
@@ -6208,4 +6236,6 @@ function showUpdateBanner(){
   document.getElementById('updateReloadBtn').onclick=()=>location.reload();
 }
 setInterval(checkForNewVersion, 5*60*1000);
-document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) checkForNewVersion(); });
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden){ checkForNewVersion(); refreshFromCloudOnResume(); } });
+window.addEventListener('pageshow', ()=>{ refreshFromCloudOnResume(); });
+window.addEventListener('focus', ()=>{ refreshFromCloudOnResume(); });
