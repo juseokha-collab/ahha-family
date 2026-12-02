@@ -5884,6 +5884,17 @@ function sanitizeReflectionHtml(html){
   (function clean(node){
     Array.from(node.childNodes).forEach(child=>{
       if(child.nodeType===Node.TEXT_NODE) return;
+      // Pasted images: keep only an <img data-rimg="id"> reference; the
+      // actual image lives in its own Firestore doc (shared/rimg-<id>).
+      if(child.nodeType===Node.ELEMENT_NODE && child.tagName==='IMG'){
+        const rid=child.getAttribute('data-rimg')||'';
+        if(/^[a-z0-9]{4,40}$/i.test(rid)){
+          Array.from(child.attributes).forEach(a=>child.removeAttribute(a.name));
+          child.setAttribute('data-rimg', rid);
+          child.setAttribute('class','reflection-img');
+        } else node.removeChild(child);
+        return;
+      }
       if(child.nodeType!==Node.ELEMENT_NODE || !allowedTags.has(child.tagName)){
         node.replaceChild(document.createTextNode(child.textContent||''), child);
         return;
@@ -5902,7 +5913,81 @@ function sanitizeReflectionHtml(html){
 function reflectionIsBlank(html){
   const wrap=document.createElement('div');
   wrap.innerHTML=html;
-  return !(wrap.textContent||'').trim().length;
+  return !(wrap.textContent||'').trim().length && !wrap.querySelector('img[data-rimg]');
+}
+/* ---- pasted images (clipboard → compressed JPEG → shared/rimg-<id>) ---- */
+const reflectionImgCache={};
+function reflectionImgRef(id){ return db.collection('shared').doc('rimg-'+id); }
+function reflectionImgIds(html){
+  const out=[]; const re=/data-rimg="([a-z0-9]+)"/gi; let m;
+  while((m=re.exec(html||''))) out.push(m[1]);
+  return out;
+}
+function compressImageFile(file){
+  return new Promise((resolve,reject)=>{
+    const url=URL.createObjectURL(file);
+    const img=new Image();
+    img.onload=()=>{
+      URL.revokeObjectURL(url);
+      let maxDim=1600, quality=0.82, dataUrl='';
+      for(let i=0;i<8;i++){
+        const scale=Math.min(1, maxDim/Math.max(img.width,img.height));
+        const c=document.createElement('canvas');
+        c.width=Math.max(1,Math.round(img.width*scale)); c.height=Math.max(1,Math.round(img.height*scale));
+        const ctx=c.getContext('2d');
+        ctx.fillStyle='#fff'; ctx.fillRect(0,0,c.width,c.height);
+        ctx.drawImage(img,0,0,c.width,c.height);
+        dataUrl=c.toDataURL('image/jpeg', quality);
+        if(dataUrl.length<700000) break; // stay well under Firestore's 1MB doc limit
+        maxDim=Math.round(maxDim*0.8); quality=Math.max(0.5, quality-0.07);
+      }
+      resolve(dataUrl);
+    };
+    img.onerror=()=>{ URL.revokeObjectURL(url); reject(new Error('이미지를 읽을 수 없어요')); };
+    img.src=url;
+  });
+}
+function hydrateReflectionImages(root){
+  root.querySelectorAll('img[data-rimg]').forEach(img=>{
+    const id=img.dataset.rimg;
+    img.classList.add('reflection-img');
+    if(reflectionImgCache[id]){ img.src=reflectionImgCache[id]; return; }
+    img.alt='이미지 불러오는 중…';
+    reflectionImgRef(id).get().then(snap=>{
+      const data=snap.exists ? (snap.data()||{}).data : null;
+      if(data){ reflectionImgCache[id]=data; root.querySelectorAll(`img[data-rimg="${id}"]`).forEach(x=>x.src=data); }
+      else img.alt='이미지를 찾을 수 없어요';
+    }).catch(()=>{ img.alt='이미지를 불러오지 못했어요'; });
+  });
+}
+function deleteReflectionImages(htmlList){
+  htmlList.forEach(h=>reflectionImgIds(h).forEach(id=>{
+    delete reflectionImgCache[id];
+    reflectionImgRef(id).delete().catch(()=>{});
+  }));
+}
+function bindReflectionPaste(el){
+  el.querySelectorAll('.reflection-editor').forEach(editor=>{
+    editor.addEventListener('paste', async e=>{
+      const items=Array.from((e.clipboardData&&e.clipboardData.items)||[]);
+      const files=items.filter(it=>it.kind==='file' && it.type.startsWith('image/')).map(it=>it.getAsFile()).filter(Boolean);
+      if(!files.length) return;
+      e.preventDefault();
+      for(const file of files){
+        try{
+          const dataUrl=await compressImageFile(file);
+          const id=uid();
+          reflectionImgCache[id]=dataUrl;
+          await reflectionImgRef(id).set({data:dataUrl, createdAt:Date.now(), author:currentAuthorKey()});
+          editor.focus();
+          document.execCommand('insertHTML', false, `<img data-rimg="${id}" class="reflection-img" src="${dataUrl}"><br>`);
+        }catch(err){
+          console.warn('image paste failed', err);
+          alert('이미지 붙여넣기에 실패했어요: '+(err&&err.message||err));
+        }
+      }
+    });
+  });
 }
 function reflectionEditorHtml(idPrefix, initialHtml){
   return `
@@ -5996,6 +6081,11 @@ function renderReflection(){
     }).join('') : `<div class="card"><div class="empty">아직 남겨진 글이 없어요</div></div>`}
   `;
   bindReflectionFmtButtons(el);
+  bindReflectionPaste(el);
+  hydrateReflectionImages(el);
+  el.querySelectorAll('.content-text img.reflection-img').forEach(img=>{
+    img.addEventListener('click', ()=>img.classList.toggle('zoomed'));
+  });
   document.getElementById('postReflectionBtn').onclick=()=>{
     const editor=document.getElementById('newReflectionEditor');
     if(reflectionIsBlank(editor.innerHTML)) return;
@@ -6016,7 +6106,12 @@ function renderReflection(){
       const editor=document.getElementById('postEdit_'+id);
       if(reflectionIsBlank(editor.innerHTML)) return;
       const post=(state.reflections||[]).find(p=>p.id===id);
-      if(post) post.text=sanitizeReflectionHtml(editor.innerHTML);
+      if(post){
+        const newHtml=sanitizeReflectionHtml(editor.innerHTML);
+        const keep=new Set(reflectionImgIds(newHtml));
+        reflectionImgIds(post.text).filter(i=>!keep.has(i)).forEach(i=>deleteReflectionImages([`data-rimg="${i}"`]));
+        post.text=newHtml;
+      }
       reflectionEditPostId=null;
       queueSave(); renderReflection();
     });
@@ -6026,6 +6121,8 @@ function renderReflection(){
       if(!confirm('이 글을 삭제할까요? 댓글도 함께 삭제돼요.')) return;
       const id=btn.dataset.delPost;
       const relatedComments=(state.reflectionComments||[]).filter(c=>c.postId===id);
+      const delPost=(state.reflections||[]).find(p=>p.id===id);
+      deleteReflectionImages([delPost?delPost.text:'', ...relatedComments.map(c=>c.text)]);
       state.reflections=state.reflections.filter(p=>p.id!==id);
       state.reflectionComments=(state.reflectionComments||[]).filter(c=>c.postId!==id);
       markDeleted(id);
@@ -6045,7 +6142,12 @@ function renderReflection(){
       const editor=document.getElementById('commentEdit_'+id);
       if(reflectionIsBlank(editor.innerHTML)) return;
       const comment=(state.reflectionComments||[]).find(c=>c.id===id);
-      if(comment) comment.text=sanitizeReflectionHtml(editor.innerHTML);
+      if(comment){
+        const newHtml=sanitizeReflectionHtml(editor.innerHTML);
+        const keep=new Set(reflectionImgIds(newHtml));
+        reflectionImgIds(comment.text).filter(i=>!keep.has(i)).forEach(i=>deleteReflectionImages([`data-rimg="${i}"`]));
+        comment.text=newHtml;
+      }
       reflectionEditCommentId=null;
       queueSave(); renderReflection();
     });
@@ -6054,6 +6156,8 @@ function renderReflection(){
     btn.addEventListener('click', ()=>{
       if(!confirm('댓글을 삭제할까요?')) return;
       const id=btn.dataset.delComment;
+      const delC=(state.reflectionComments||[]).find(c=>c.id===id);
+      if(delC) deleteReflectionImages([delC.text]);
       state.reflectionComments=(state.reflectionComments||[]).filter(c=>c.id!==id);
       markDeleted(id);
       queueSave(); renderReflection();
